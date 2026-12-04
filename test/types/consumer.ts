@@ -42,6 +42,10 @@ async function main(): Promise<void> {
   const sets: QueryResult[] | undefined = call.resultSets;
   if (sets) { const n: number = sets.length; void n; }
 
+  // setSearchWait(): writes answer once searchable, then back off.
+  const waited: void = await client.setSearchWait(true);
+  await client.setSearchWait(false);
+
   // batch(): typed rows, total affected count.
   const affected: number = await client.batch(
     'INSERT INTO users (id, name, tags) VALUES ($1, $2, $3)',

@@ -1,6 +1,6 @@
 'use strict';
 // A connection's session — its database, its SET CONSISTENCY override, its
-// scan budget and an open transaction — across what a client does behind the
+// scan budget, its search wait and an open transaction — across what a client does behind the
 // application's back: re-dialling a lost connection, and handing a pooled
 // connection from one borrower to the next. Against an in-process server that
 // keeps each connection's session, as the real one does.
@@ -17,7 +17,7 @@ const BUDGET_EXCEEDED = 'resource limit: scan budget exceeded (2 rows examined)'
  * - A new connection is in database `default`, with no consistency
  *   override, no scan budget and no transaction.
  * - `USE [DATABASE] <name>`, `SET CONSISTENCY …`, `SET SCAN BUDGET …`,
- *   `BEGIN …`, `COMMIT`, `ROLLBACK` act on the connection's session, as the
+ *   `SET SEARCH WAIT { ON | OFF | DEFAULT }`, `BEGIN …`, `COMMIT`, `ROLLBACK` act on the connection's session, as the
  *   real server's do (`ROLLBACK` with nothing open succeeds, `COMMIT` with
  *   nothing open is an error).
  * - `SELECT …` answers one row describing the session it ran in — `db`,
@@ -50,6 +50,7 @@ function sessionServer() {
     }
     if (/^set scan budget default$/i.test(sql)) { s.budget = null; return F.ddl(); }
     if (/^set scan budget (rows|bytes) \d+/i.test(sql)) { s.budget = sql; return F.ddl(); }
+    if ((m = /^set search wait (on|off|default)$/i.exec(sql))) { s.searchWait = /^on$/i.test(m[1]); return F.ddl(); }
     if ((m = /^set consistency (one|quorum|all|default)$/i.exec(sql))) {
       s.consistency = m[1].toUpperCase() === 'DEFAULT' ? null : m[1].toUpperCase();
       return F.ddl();
@@ -79,7 +80,7 @@ function sessionServer() {
   };
   const handle = (req, conn) => {
     if (conn.session === undefined) {
-      conn.session = { n: ++connections, db: 'default', consistency: null, budget: null, txn: null };
+      conn.session = { n: ++connections, db: 'default', consistency: null, budget: null, searchWait: false, txn: null };
     }
     if (req.op === 2) return F.error('statement kind cannot be prepared');
     if (req.op !== 1 && req.op !== 5) return undefined;                // Hello -> Ddl
@@ -189,7 +190,8 @@ test('a setting the server refuses on the re-dialled connection fails the statem
   await withSession(async (server, srv) => {
     const c = await connected(srv, { database: 'app' });
     for (const [setting, sent] of [['SET CONSISTENCY ALL', ['USE "app"', 'SET CONSISTENCY ALL']],
-      ['SET SCAN BUDGET ROWS 2 BYTES 4096', ['USE "app"', 'SET CONSISTENCY ALL', 'SET SCAN BUDGET ROWS 2 BYTES 4096']]]) {
+      ['SET SCAN BUDGET ROWS 2 BYTES 4096', ['USE "app"', 'SET CONSISTENCY ALL', 'SET SCAN BUDGET ROWS 2 BYTES 4096']],
+      ['SET SEARCH WAIT ON', ['USE "app"', 'SET CONSISTENCY ALL', 'SET SEARCH WAIT ON']]]) {
       await c.query(setting);
       server.refuse.set(setting, `refused: ${setting}`);
       await lose(c, srv);
@@ -207,6 +209,68 @@ test('a setting the server refuses on the re-dialled connection fails the statem
       await c.query('SET SCAN BUDGET DEFAULT');
       assert.deepEqual(await where(c), { db: 'app', consistency: 'ALL', txn: false, ids: [] });
     }
+    await c.end();
+  });
+});
+
+test('SET SEARCH WAIT ON is sent again on a re-dialled connection after the consistency and the scan budget; OFF and DEFAULT clear it; setSearchWait() is the same setting', async () => {
+  await withSession(async (server, srv) => {
+    const c = await connected(srv, { database: 'app' });
+    const write = 'INSERT INTO notes (id) VALUES (1)';
+    const afterLoss = async (n) => {
+      await lose(c, srv);
+      await c.query(write);
+      return server.on(n);
+    };
+    await c.query('SET CONSISTENCY ALL');
+    await c.query('SET SCAN BUDGET ROWS 9');
+    await c.query('set search wait on; -- writes answer once searchable');
+    // The order of rule 11: database, consistency, scan budget, search wait.
+    assert.deepEqual(await afterLoss(2), ['USE "app"', 'SET CONSISTENCY ALL', 'SET SCAN BUDGET ROWS 9', 'set search wait on', write]);
+    await c.query('SET CONSISTENCY DEFAULT');
+    await c.query('SET SCAN BUDGET DEFAULT');
+    // OFF clears the note: a new connection's writes answer without waiting.
+    await c.query('SET SEARCH WAIT OFF');
+    assert.deepEqual(await afterLoss(3), ['USE "app"', write]);
+    // The helper, then cleared by the statement.
+    await c.setSearchWait(true);
+    assert.deepEqual(await afterLoss(4), ['USE "app"', 'SET SEARCH WAIT ON', write]);
+    await c.query('SET SEARCH WAIT DEFAULT');
+    assert.deepEqual(await afterLoss(5), ['USE "app"', write]);
+    // The statement, then cleared by the helper — which sends DEFAULT.
+    await c.query('SET SEARCH WAIT ON');
+    await c.setSearchWait(false);
+    assert.deepEqual(server.on(5).slice(-2), ['SET SEARCH WAIT ON', 'SET SEARCH WAIT DEFAULT']);
+    assert.deepEqual(await afterLoss(6), ['USE "app"', write]);
+    // Through stream() too.
+    await collect(c.stream('SET SEARCH WAIT ON'));
+    assert.deepEqual(await afterLoss(7), ['USE "app"', 'SET SEARCH WAIT ON', write]);
+    await c.setSearchWait(false);
+    // One the server refused is never the session's, statement or helper.
+    server.refuse.set('SET SEARCH WAIT ON', 'SET SEARCH WAIT needs a driver connection');
+    await assert.rejects(c.query('SET SEARCH WAIT ON'), /needs a driver connection/);
+    await assert.rejects(c.setSearchWait(true), /needs a driver connection/);
+    server.refuse.clear();
+    assert.deepEqual(await afterLoss(8), ['USE "app"', write]);
+    await c.end();
+  });
+});
+
+test('a SET SEARCH WAIT ON lost under its connection is not noted: the next statement re-dials without it and the application sends it again', async () => {
+  // The client never sends a statement again by itself, a SET included: the
+  // one in flight fails with the connection error, and the connection it
+  // may have set is gone with it.
+  await withSession(async (server, srv) => {
+    const c = await connected(srv, { database: 'app' });
+    server.dies.add('SET SEARCH WAIT ON');
+    await assert.rejects(c.setSearchWait(true), /connection (lost|closed)/);
+    server.dies.clear();
+    await c.query('INSERT INTO notes (id) VALUES (1)');
+    assert.deepEqual(server.on(2), ['USE "app"', 'INSERT INTO notes (id) VALUES (1)']);
+    await c.setSearchWait(true);
+    await lose(c, srv);
+    await c.query('INSERT INTO notes (id) VALUES (2)');
+    assert.deepEqual(server.on(3), ['USE "app"', 'SET SEARCH WAIT ON', 'INSERT INTO notes (id) VALUES (2)']);
     await c.end();
   });
 });
@@ -230,7 +294,7 @@ test('a pooled connection that is re-dialled while a borrower holds it gets that
   });
 });
 
-test('sessionSetting reads exactly one SET CONSISTENCY or SET SCAN BUDGET statement, and nothing else', () => {
+test('sessionSetting reads exactly one SET CONSISTENCY, SET SCAN BUDGET or SET SEARCH WAIT statement, and nothing else', () => {
   const set = (kind, text) => ({ kind, text });
   const cases = [
     ['SET CONSISTENCY ALL', set('consistency', 'SET CONSISTENCY ALL')],
@@ -246,12 +310,22 @@ test('sessionSetting reads exactly one SET CONSISTENCY or SET SCAN BUDGET statem
     ['set scan budget bytes 10 rows 2', set('scanBudget', 'set scan budget bytes 10 rows 2')],
     ['SET SCAN BUDGET DEFAULT', set('scanBudget', null)],
     ['SET SCAN BUDGET default -- off', set('scanBudget', null)],
+    ['SET SEARCH WAIT ON', set('searchWait', 'SET SEARCH WAIT ON')],
+    ['set search  wait on;', set('searchWait', 'set search wait on')],
+    ['  Set Search\n Wait\tOn -- searchable ; ', set('searchWait', 'Set Search Wait On')],
+    // OFF and DEFAULT both clear it: there is no server-wide default to keep.
+    ['SET SEARCH WAIT OFF', set('searchWait', null)],
+    ['SET SEARCH WAIT DEFAULT', set('searchWait', null)],
+    ['set search wait default;', set('searchWait', null)],
     // What the server will make of the rest is its business: the text is kept as written.
     ['SET CONSISTENCY', set('consistency', 'SET CONSISTENCY')],
     ['SET SCAN BUDGET', set('scanBudget', 'SET SCAN BUDGET')],
     // Not exactly one such statement: left alone.
     ['SET CONSISTENCY ALL; SELECT 1', null],
     ['SET SCAN BUDGET ROWS 1; SET CONSISTENCY ALL', null],
+    ['SET SEARCH WAIT ON; INSERT INTO t (id) VALUES (1)', null],
+    ['SET SEARCH ON', null],
+    ['SET WAIT ON', null],
     ['SET CONSISTENCY ALL;;', null],
     ['SET CONFIG a.b = \'SET CONSISTENCY ALL\'', null],
     ['SET SCAN ROWS 1', null],
@@ -535,7 +609,7 @@ async function withPool(opts, fn) {
   });
 }
 
-test('Pool: a connection reaches the next borrower in the pool\'s own session — its database, no scan budget, no consistency override', async () => {
+test('Pool: a connection reaches the next borrower in the pool\'s own session — its database, no scan budget, no search wait, no consistency override', async () => {
   // Without a database option the pool's database is the one every new
   // connection starts in.
   for (const [opts, home] of [[{}, 'default'], [{ database: 'app' }, 'app']]) {
@@ -543,6 +617,7 @@ test('Pool: a connection reaches the next borrower in the pool\'s own session �
       const first = await pool.acquire();
       await first.query('USE other');
       await first.query('SET SCAN BUDGET ROWS 1');
+      await first.query('SET SEARCH WAIT ON');
       await first.query('SET CONSISTENCY ALL');
       server.log.length = 0;
       await pool.release(first);
@@ -551,8 +626,8 @@ test('Pool: a connection reaches the next borrower in the pool\'s own session �
       // In the pool's database, not refused for a scan budget, at its own consistency.
       assert.deepEqual(await where(second), { db: home, consistency: null, txn: false, ids: [] }, home);
       // The server saw the connection put back before that statement, when it was returned.
-      assert.deepEqual(server.log, [`1: USE "${home}"`, '1: SET SCAN BUDGET DEFAULT', '1: SET CONSISTENCY DEFAULT',
-        '1: SELECT count(*) FROM notes'], home);
+      assert.deepEqual(server.log, [`1: USE "${home}"`, '1: SET SCAN BUDGET DEFAULT', '1: SET SEARCH WAIT DEFAULT',
+        '1: SET CONSISTENCY DEFAULT', '1: SELECT count(*) FROM notes'], home);
       // The notes went with it: re-dialled under the second borrower, the
       // connection is given the pool's session, not the first borrower's.
       await lose(second, srv);
@@ -578,6 +653,13 @@ test('Pool: only what a borrower changed is put back, and one that changed nothi
     assert.deepEqual(await borrow(), []);
     assert.deepEqual(await borrow('SET SCAN BUDGET ROWS 5 BYTES 100'), ['SET SCAN BUDGET DEFAULT']);
     assert.deepEqual(await borrow('SET CONSISTENCY ONE'), ['SET CONSISTENCY DEFAULT']);
+    assert.deepEqual(await borrow('SET SEARCH WAIT ON'), ['SET SEARCH WAIT DEFAULT']);
+    // The helper is the same setting.
+    server.log.length = 0;
+    await pool.withConnection((c) => c.setSearchWait(true));
+    assert.deepEqual(server.log.map((l) => l.replace(/^\d+: /, '')), ['SET SEARCH WAIT ON', 'SET SEARCH WAIT DEFAULT']);
+    // Turned on, then off again: nothing to put back.
+    assert.deepEqual(await borrow('SET SEARCH WAIT ON', 'SET SEARCH WAIT OFF'), []);
     assert.deepEqual(await borrow('USE other'), ['USE "app"']);
     // What the borrower put back itself is not put back again.
     assert.deepEqual(await borrow('USE other', 'SET SCAN BUDGET ROWS 5', 'SET CONSISTENCY ALL',
@@ -614,6 +696,7 @@ test('Pool: a connection that cannot be put back is closed, and the next borrowe
     assert.equal(srv.connections, 2);
     // The same for each of the others.
     for (const [refused, ...statements] of [['USE "default"', 'USE other'], ['SET SCAN BUDGET DEFAULT', 'SET SCAN BUDGET ROWS 1'],
+      ['SET SEARCH WAIT DEFAULT', 'SET SEARCH WAIT ON'],
       ['ROLLBACK', 'BEGIN']]) {
       server.refuse.clear();
       server.refuse.set(refused, `refused: ${refused}`);

@@ -4,6 +4,23 @@ All notable changes to the skaidb Node.js driver. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `SET SEARCH WAIT ON` is a setting of the session, like `SET SCAN BUDGET`
+  (server with `SET SEARCH WAIT`). With it on, a connection's `INSERT`,
+  `UPDATE` and `DELETE` outside a transaction answer only once their rows
+  are searchable. The client notes the last one the server accepted
+  (through `query()` or `stream()`, as one statement of its own) and sends
+  it again on every new connection, after the `SET CONSISTENCY` and the
+  `SET SCAN BUDGET`; `SET SEARCH WAIT OFF` and `SET SEARCH WAIT DEFAULT`
+  clear the note, and one the server refused is not noted. A pool takes it
+  off a connection with `SET SEARCH WAIT DEFAULT` before the next
+  borrower, only when the borrower left it on.
+- `client.setSearchWait(on)`: sends `SET SEARCH WAIT ON` or `SET SEARCH
+  WAIT DEFAULT`; it and the statement are one setting. Typed in
+  `skaidb.d.ts`; `examples/basic.js` searches a row right after writing it.
+
 ## [1.5.2] - 2026-11-16
 
 ### Fixed

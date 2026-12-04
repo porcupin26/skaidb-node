@@ -461,13 +461,15 @@ function statementWords(sql) {
 }
 
 /**
- * The session setting `sql` makes when it is exactly one `SET CONSISTENCY …`
- * or `SET SCAN BUDGET …` statement, as {kind, text}: `kind` is
- * `'consistency'` or `'scanBudget'` and `text` the statement to send again
- * on a new connection — as written, comments gone — or null when its next
- * word is DEFAULT, which clears the setting. null for anything else, which
- * is left alone. The statement is not read any further: what it sets is the
- * server's business, and only one the server accepted is kept.
+ * The session setting `sql` makes when it is exactly one `SET CONSISTENCY …`,
+ * `SET SCAN BUDGET …` or `SET SEARCH WAIT …` statement, as {kind, text}:
+ * `kind` is `'consistency'`, `'scanBudget'` or `'searchWait'` and `text` the
+ * statement to send again on a new connection — as written, comments gone —
+ * or null when it clears the setting: its next word is DEFAULT, or for
+ * `SET SEARCH WAIT` anything but ON (`OFF` turns it off as `DEFAULT` does;
+ * there is no server-wide default to fall back to). null for anything else,
+ * which is left alone. The statement is not read any further: what it sets
+ * is the server's business, and only one the server accepted is kept.
  */
 function sessionSetting(sql) {
   const words = statementWords(sql);
@@ -478,6 +480,9 @@ function sessionSetting(sql) {
   let next;
   if (word(1) === 'consistency') { kind = 'consistency'; next = 2; }
   else if (word(1) === 'scan' && word(2) === 'budget') { kind = 'scanBudget'; next = 3; }
+  else if (word(1) === 'search' && word(2) === 'wait') {
+    return { kind: 'searchWait', text: word(3) === 'on' ? words.join(' ') : null };
+  }
   else return null;
   return { kind, text: word(next) === 'default' ? null : words.join(' ') };
 }
@@ -592,11 +597,12 @@ class Client {
     // A USE statement the server accepted moves it (see _noteSession).
     this.database = opts.database || null;
     // The session's settings, each as the statement that made it — the last
-    // `SET CONSISTENCY …` and the last `SET SCAN BUDGET …` the server
-    // accepted, null when there is none or it was cleared with DEFAULT. They
-    // live on the connection, so a new one is given them again, after the
-    // database and before anything else is sent.
-    this._settings = { consistency: null, scanBudget: null };
+    // `SET CONSISTENCY …`, the last `SET SCAN BUDGET …` and the last
+    // `SET SEARCH WAIT ON` the server accepted, null when there is none or
+    // it was cleared (DEFAULT, or SEARCH WAIT OFF). They live on the
+    // connection, so a new one is given them again, after the database and
+    // before anything else is sent.
+    this._settings = { consistency: null, scanBudget: null, searchWait: null };
     // A re-dial made for a USE statement does not enter the database that
     // statement leaves (`_leaving`, for the length of that dial). Until the
     // USE is answered the connection is then `_adrift`: in the server's
@@ -840,10 +846,11 @@ class Client {
 
   /**
    * Put a connection that has just logged in into the client's session: its
-   * database, then the consistency override and the scan budget the
-   * application set with statements of its own. A new connection has none
-   * of them, and the statement that comes next must not run in another
-   * database, at another consistency or without the limit it was given: if
+   * database, then the consistency override, the scan budget and the search
+   * wait the application set with statements of its own. A new connection
+   * has none of them, and the statement that comes next must not run in
+   * another database, at another consistency, without the limit it was
+   * given or answer before its rows are searchable: if
    * the server refuses one of these, that error fails the dial, and with it
    * the statement.
    *
@@ -863,6 +870,7 @@ class Client {
     if (this.database && !this._leaving) await send(useStatement(this.database));
     if (this._settings.consistency !== null) await send(this._settings.consistency);
     if (this._settings.scanBudget !== null) await send(this._settings.scanBudget);
+    if (this._settings.searchWait !== null) await send(this._settings.searchWait);
   }
 
   _onData(d) {
@@ -1167,9 +1175,11 @@ class Client {
    * session, which a re-dialled connection has to be given again. A USE
    * statement moved it to another database — a new connection starts in the
    * default one, where the next statement would find another table of the
-   * same name. A SET CONSISTENCY or SET SCAN BUDGET statement is the
-   * setting of its kind from now on, or clears it (DEFAULT) — a new
-   * connection reads at the request's own level, with no limit on a scan.
+   * same name. A SET CONSISTENCY, SET SCAN BUDGET or SET SEARCH WAIT
+   * statement is the setting of its kind from now on, or clears it (DEFAULT;
+   * SEARCH WAIT OFF) — a new connection reads at the request's own level,
+   * with no limit on a scan, and its writes answer without waiting for
+   * search.
    * A BEGIN opened a transaction, which lives on this connection alone
    * until a COMMIT or ROLLBACK ends it — unless it is transaction()'s own,
    * which that keeps track of itself.
@@ -1504,6 +1514,19 @@ class Client {
       if (leaving) this._driftedOff();
       done();
     }
+  }
+
+  /**
+   * Make this connection's INSERT, UPDATE and DELETE outside a transaction
+   * answer only once their rows are searchable (`on`), or answer as soon as
+   * they are applied again (`!on`): `SET SEARCH WAIT ON` / `SET SEARCH WAIT
+   * DEFAULT`, sent as a statement. It and a `SET SEARCH WAIT …` the
+   * application sends itself are one setting: the client notes it, gives it
+   * to a re-dialled connection and a pool takes it off before the next
+   * borrower. Rejects with the server's error, and then nothing is noted.
+   */
+  async setSearchWait(on) {
+    await this.query(on ? 'SET SEARCH WAIT ON' : 'SET SEARCH WAIT DEFAULT');
   }
 
   /**
@@ -2218,7 +2241,8 @@ class Pool extends EventEmitter {
    * Put a connection that comes back into the session every borrower
    * starts in: no transaction open, the pool's database — its `database`
    * option, or without one the database every new connection starts in —
-   * no scan budget and no consistency override. The client's notes say
+   * no scan budget, no search wait and no consistency override. The
+   * client's notes say
    * what its borrower changed, and only that is sent, so a borrower that
    * changed nothing costs no round trip; the statements go through the
    * client like any other, which clears the notes with them. Resolves to
@@ -2240,12 +2264,13 @@ class Pool extends EventEmitter {
         if (!away()) conn.database = this._database;
       }
       if (conn._settings.scanBudget !== null) await send('SET SCAN BUDGET DEFAULT');
+      if (conn._settings.searchWait !== null) await send('SET SEARCH WAIT DEFAULT');
       if (conn._settings.consistency !== null) await send('SET CONSISTENCY DEFAULT');
     } catch (_) {
       return false;
     }
-    return conn._handTxn === null && !away()
-      && conn._settings.scanBudget === null && conn._settings.consistency === null;
+    return conn._handTxn === null && !away() && conn._settings.scanBudget === null
+      && conn._settings.searchWait === null && conn._settings.consistency === null;
   }
 
   /**

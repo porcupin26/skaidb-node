@@ -322,6 +322,23 @@ pass it as `after` to resume. Push delivery is available over MQTT on
   `signal` ends the iteration cleanly, with no error; a signal that is
   already aborted yields nothing and sends nothing.
 
+### `client.setSearchWait(on): Promise<void>`
+
+Sends `SET SEARCH WAIT ON` (`on` true) or `SET SEARCH WAIT DEFAULT` (`on`
+false). With it on, the connection's `INSERT`, `UPDATE` and `DELETE`
+outside a transaction answer only once their rows are searchable through
+the full-text search indexes on the members holding them, up to the
+statement timeout; a write to a table with no search index does not wait.
+A write whose wait fell short rejects with `cluster error: search wait not
+met: the write is applied, but N of M members holding "t" confirmed it
+searchable within the statement timeout (K needed)`: the write is applied,
+so only an idempotent statement is safe to run again. The helper and a
+`SET SEARCH WAIT …` statement sent through `query()` or `stream()` are one
+setting: it is noted when the server accepts it and given back to a
+re-dialled connection ([Reconnect](#reconnect)), and a pool takes it off
+before the next borrower. Rejects with the server's error when the server
+refuses it, and then nothing is noted.
+
 ### `client.isUsable(): boolean`
 
 `true` while connected, `false` after `end()` or once a transport error broke
@@ -388,14 +405,18 @@ which is in neither database, is given up, and the next statement dials
 again and fails as before.
 
 So do the session's settings. `SET CONSISTENCY { ONE | QUORUM | ALL }` (an
-override for every statement on the connection) and `SET SCAN BUDGET ROWS
-<n> [BYTES <n>]` are state of the connection too, and a new one has
-neither. The client notes the last statement of each kind the server
+override for every statement on the connection), `SET SCAN BUDGET ROWS
+<n> [BYTES <n>]` and `SET SEARCH WAIT ON` (also sent by
+`setSearchWait(true)`) are state of the connection too, and a new one has
+none of them. The client notes the last statement of each kind the server
 accepted — sent through `query()` or `stream()` as one statement of its
 own, any case, an optional trailing `;`, `--` comments allowed — and sends
 it again on a new connection, after the `USE` and before the statement:
-first the `SET CONSISTENCY`, then the `SET SCAN BUDGET`. `SET … DEFAULT`
-clears the note, so a setting that was cleared is not sent again. If the
+first the `SET CONSISTENCY`, then the `SET SCAN BUDGET`, then the `SET
+SEARCH WAIT ON`. `SET … DEFAULT` (and `SET SEARCH WAIT OFF`) clears the
+note, so a setting that was cleared is not sent again. A setting whose
+connection was lost under it rejects with the connection error and is not
+noted; the driver never sends it again by itself. If the
 server refuses one of them on the new connection the statement rejects
 with that error and is not sent: it never runs at another consistency or
 without the limit the application set.
@@ -424,7 +445,7 @@ An unknown `loadBalancing` or `idleOrder`, `maxsize < 1` or
 | Member | Meaning |
 |---|---|
 | `pool.acquire(options?): Promise<Client>` | An idle connection to the member the policy picks, validated with `isUsable()` after its socket's pending events were heard (one the server closed while it sat idle is discarded and the next tried), or one freshly dialed to it — a failed dial falls through to the other usable members, then to the unusable ones. `options.affinity` (any value; a user or session id) scopes `readYourWrites`; without it checkouts share one pool-wide key. Rejects with `pool is closed` after `end()`, with `no reachable endpoint in …` when no member can be dialed, with the server's own error when a member was reached and refused the session (the pool's `database` does not exist), and with `every new connection broke during member discovery` when, with `discover`, three new connections in a row were lost to a member that takes the login and never answers `SHOW ENDPOINTS`. |
-| `pool.release(conn): Promise<void>` | Returns a connection; closes it instead when it is broken, its member is ejected, not `ready` or gone, the pool is closed, `maxsize` idle connections already exist, a `transaction()` may still be open on it (one still running, or one whose `ROLLBACK` failed), or a stream the borrower opened on it was neither finished nor closed (it would keep the next borrower's statements waiting). Before it is pooled, a connection is put back into the pool's own session, the one every borrower starts in — the pool's `database` (without the option: `default`, where every new connection starts), no scan budget, no consistency override, no transaction open: a transaction the borrower opened with a `BEGIN` statement and did not end gets `ROLLBACK`, a `USE` gets `USE "<the pool's database>"`, a `SET SCAN BUDGET` gets `SET SCAN BUDGET DEFAULT`, a `SET CONSISTENCY` gets `SET CONSISTENCY DEFAULT`, in that order and only the ones the borrower made necessary. If one of them fails (a server before 0.349 refuses `SET CONSISTENCY DEFAULT`) the connection is closed instead. |
+| `pool.release(conn): Promise<void>` | Returns a connection; closes it instead when it is broken, its member is ejected, not `ready` or gone, the pool is closed, `maxsize` idle connections already exist, a `transaction()` may still be open on it (one still running, or one whose `ROLLBACK` failed), or a stream the borrower opened on it was neither finished nor closed (it would keep the next borrower's statements waiting). Before it is pooled, a connection is put back into the pool's own session, the one every borrower starts in — the pool's `database` (without the option: `default`, where every new connection starts), no scan budget, no search wait, no consistency override, no transaction open: a transaction the borrower opened with a `BEGIN` statement and did not end gets `ROLLBACK`, a `USE` gets `USE "<the pool's database>"`, a `SET SCAN BUDGET` gets `SET SCAN BUDGET DEFAULT`, a `SET SEARCH WAIT ON` (or `setSearchWait(true)`) gets `SET SEARCH WAIT DEFAULT`, a `SET CONSISTENCY` gets `SET CONSISTENCY DEFAULT`, in that order and only the ones the borrower made necessary. If one of them fails (a server before 0.349 refuses `SET CONSISTENCY DEFAULT`) the connection is closed instead. |
 | `pool.withConnection(fn)` · `pool.withConnection(options, fn)`: `Promise<T>` | `acquire(options)`, run `fn(conn)`, `release()` however `fn` ends. |
 | `pool.transaction(body, opts?): Promise<T>` | [`client.transaction(body, opts)`](#clienttransactionbody-opts-promiset) on one checked-out connection: checked out once, held for every statement and every run, released however it ends. `body` gets that connection. `opts = { attempts?, begin?, affinity? }`, `affinity` as in `acquire()`. Bad arguments reject before a connection is checked out. |
 | `pool.members(): PoolMember[]` | One entry per member, in endpoint order: `endpoint` (what the pool dials), `canonical` (the member's own name once discovered, else `null`), `state` (`'ready'`, `'ejected'`, `'resyncing'`, `'unreachable'`, `'unlisted'`), `latencyMs` (round-trip average, `null` until measured), `inUse`, `idle`, `seed`. |

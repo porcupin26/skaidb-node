@@ -247,7 +247,8 @@ export class Client {
   /**
    * Dial the seeds in shuffled order until one connects and authenticates,
    * then send Hello, `USE <database>` if the client is in one, and the
-   * `SET CONSISTENCY` / `SET SCAN BUDGET` it was last sent as statements.
+   * `SET CONSISTENCY` / `SET SCAN BUDGET` / `SET SEARCH WAIT ON` it was last
+   * sent as statements.
    * Until it has resolved, every statement rejects with `not connected:
    * await connect() first`.
    */
@@ -266,6 +267,15 @@ export class Client {
    */
   query<Row = any>(text: string, values?: Value[]): Promise<QueryResult<Row>>;
   query<Row = any>(config: QueryConfig, values?: Value[]): Promise<QueryResult<Row>>;
+
+  /**
+   * `SET SEARCH WAIT ON` (`on`) or `SET SEARCH WAIT DEFAULT` (`!on`): with
+   * it on, this connection's INSERT, UPDATE and DELETE outside a
+   * transaction answer only once their rows are searchable. The same
+   * setting as the statement sent through `query()`: kept across a
+   * re-dial, taken off by a pool before the next borrower.
+   */
+  setSearchWait(on: boolean): Promise<void>;
 
   /**
    * Run `sql` once per parameter row in ONE round-trip and return the total
@@ -426,7 +436,8 @@ export class Pool extends EventEmitter {
    * an open stream still holds it. What its borrower did to the session is
    * undone first — a transaction left open is rolled back, and the
    * connection goes back into the pool's database (`default` without the
-   * option) with no scan budget and no consistency override — so every
+   * option) with no scan budget, no search wait and no consistency
+   * override — so every
    * borrower starts in the pool's own session; a connection that cannot be
    * put back is closed.
    */

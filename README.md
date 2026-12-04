@@ -156,10 +156,38 @@ numeric constants (`{ ONE: 0, QUORUM: 1, ALL: 2 }`).
 `SET CONSISTENCY { ONE | QUORUM | ALL }` sent as a statement is something
 else: an override on the connection, under which every statement runs at
 that level whatever level it was sent with, until `SET CONSISTENCY DEFAULT`
-clears it (server ≥ 0.349). Like a `SET SCAN BUDGET …`, it is state of the
-session: the client gives both to a connection it [re-dials](#reconnect-and-errors),
-and a [pool](#pooling--new-pooloptions) takes both off a connection before
-the next borrower gets it.
+clears it (server ≥ 0.349). Like a `SET SCAN BUDGET …` and a `SET SEARCH
+WAIT ON`, it is state of the session: the client gives them to a connection
+it [re-dials](#reconnect-and-errors), and a [pool](#pooling--new-pooloptions)
+takes them off a connection before the next borrower gets it.
+
+### Search wait — `client.setSearchWait(on)`
+
+A write is searchable through a full-text search index a moment after it
+is applied, not at once. A writer that must find its rows with `MATCH()`
+as soon as the statement returns turns on `SET SEARCH WAIT` for its
+connection: every `INSERT`, `UPDATE` and `DELETE` outside a transaction
+then answers only once its rows are searchable (the search indexes
+committed on the members holding them), up to the statement timeout.
+
+```js
+await client.setSearchWait(true);            // SET SEARCH WAIT ON
+await client.query('INSERT INTO articles (id, body) VALUES ($1, $2)', [7, 'quick brown fox']);
+const hits = await client.query("SELECT id FROM articles WHERE MATCH(body, 'fox')");   // finds 7
+await client.setSearchWait(false);           // SET SEARCH WAIT DEFAULT
+```
+
+`setSearchWait(on)` sends `SET SEARCH WAIT ON` or `SET SEARCH WAIT DEFAULT`;
+it and the statement sent through `query()` are one setting (`SET SEARCH
+WAIT OFF` turns it off as `DEFAULT` does). The client gives it to a
+re-dialled connection after the `SET CONSISTENCY` and the `SET SCAN
+BUDGET`, and a pool takes it off with `SET SEARCH WAIT DEFAULT` before the
+next borrower. A write whose wait fell short rejects with `cluster error:
+search wait not met: the write is applied, but …` — the write stands, so
+only an idempotent statement is safe to run again. A write to a table with
+no search index does not wait. Each waiting write costs an index commit on
+the members holding its rows, so turn it on only where a read must see the
+write.
 
 ## Queries
 
@@ -481,12 +509,13 @@ name the starting members. `pool.transaction()` runs a
 
 Every borrower gets the pool's own session: the pool's `database` — without
 the option the server's `default` database, where every new connection
-starts — with no scan budget, no consistency override and no transaction
+starts — with no scan budget, no search wait, no consistency override and no transaction
 open. What a borrower did to the session is undone when its connection
 comes back: a transaction it opened with `BEGIN` and never ended is rolled
 back, a `USE` is answered with `USE <the pool's database>`, a `SET SCAN
-BUDGET` with `SET SCAN BUDGET DEFAULT`, a `SET CONSISTENCY` with `SET
-CONSISTENCY DEFAULT`. Only what is needed is sent, so a borrower that
+BUDGET` with `SET SCAN BUDGET DEFAULT`, a `SET SEARCH WAIT ON` (or
+`setSearchWait(true)`) with `SET SEARCH WAIT DEFAULT`, a `SET CONSISTENCY`
+with `SET CONSISTENCY DEFAULT`. Only what is needed is sent, so a borrower that
 changed nothing costs no round trip, and a connection that cannot be put
 back is closed instead of pooled (a server before 0.349 has no `SET
 CONSISTENCY DEFAULT`). So choose the database in the pool's options, or
@@ -577,7 +606,8 @@ Every error the driver raises is a `SkaidbError` (an `Error` subclass).
   statement **re-dials** (through the seed walk), re-authenticates, puts the
   new connection back into the session — the database (the `database`
   option, or the one last entered with a `USE` statement), then the
-  `SET CONSISTENCY …` and `SET SCAN BUDGET …` last sent as statements — and
+  `SET CONSISTENCY …`, `SET SCAN BUDGET …` and `SET SEARCH WAIT ON` last
+  sent as statements, in that order — and
   clears the prepared-statement cache — except while a transaction is open,
   `transaction()`'s or one opened with a `BEGIN` statement, which is never
   carried to another connection ([Transactions](#transactions)). If the database
