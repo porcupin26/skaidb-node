@@ -187,7 +187,7 @@ search wait not met: the write is applied, but …` — the write stands, so
 only an idempotent statement is safe to run again. A write to a table with
 no search index does not wait. Each waiting write costs an index commit on
 the members holding its rows, so turn it on only where a read must see the
-write.
+write. It has no effect inside a transaction: neither the transaction's writes nor its `COMMIT` wait. Turn it on only once every member of the cluster runs a skaidb release that knows `SET SEARCH WAIT`: the driver sends it again on a re-dialled connection, and a member of an earlier release refuses it — and with it every statement after it on that connection.
 
 ## Queries
 
