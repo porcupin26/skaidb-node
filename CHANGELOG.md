@@ -6,6 +6,8 @@ All notable changes to the skaidb Node.js driver. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-07
+
 ### Added
 - `SET SEARCH WAIT ON` is a setting of the session, like `SET SCAN BUDGET`
   (server with `SET SEARCH WAIT`). With it on, a connection's `INSERT`,
