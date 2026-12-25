@@ -4,7 +4,7 @@
   "description": "Compiles a TypeScript consumer against the published skaidb.d.ts. Not part of the package.",
   "scripts": { "check": "tsc -p ." },
   "devDependencies": {
-    "@types/node": "^22",
+    "@types/node": "^26",
     "@skaidb/client": "file:../..",
     "typescript": "^5"
   }
