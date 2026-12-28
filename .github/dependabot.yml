@@ -4,6 +4,11 @@ updates:
     directory: /test/types
     schedule:
       interval: monthly
+    ignore:
+      # The declarations must not lean on APIs newer than the Node versions CI
+      # tests (newest: 22); raise this by hand together with the CI matrix.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

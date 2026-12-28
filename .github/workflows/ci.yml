@@ -54,6 +54,10 @@ jobs:
         # goes through package.json's "types" and "files", as a user's would.
         working-directory: test/types
         run: npm install --no-audit --no-fund && npx tsc -p .
+      - name: The same with TypeScript 5 and its classic module resolution
+        # TypeScript 7 no longer has "moduleResolution": "node"; projects on 5 do.
+        working-directory: test/types
+        run: npx -y -p typescript@5 tsc -p . --module commonjs --moduleResolution node
       - name: Hello version equals package version
         run: |
           node -e '
