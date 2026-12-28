@@ -15,7 +15,7 @@ jobs:
       matrix:
         node: [18, 20, 22]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -30,7 +30,7 @@ jobs:
     name: Conformance vectors match the published copy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: conformance/vectors.json equals https://skaidb.org/conformance/vectors.json
         run: |
           curl -fsSL --retry 3 https://skaidb.org/conformance/vectors.json -o /tmp/published-vectors.json
@@ -45,7 +45,7 @@ jobs:
     name: TypeScript declarations
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
