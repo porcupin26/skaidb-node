@@ -6,6 +6,6 @@
   "devDependencies": {
     "@types/node": "^22",
     "@skaidb/client": "file:../..",
-    "typescript": "^5"
+    "typescript": "^7"
   }
 }
