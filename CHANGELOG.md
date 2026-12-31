@@ -6,6 +6,15 @@ All notable changes to the skaidb Node.js driver. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-31
+
+- `not_applied` means the server says it is safe to try again.
+  `under_replicated` means at least one replica accepted the write but
+  too few answered. Repeating a counter update can count it twice.
+  `partial_write` means earlier rows or batch entries may stand.
+
+- `SkaidbError.serverCode` distinguishes uncertain and partial writes, refused reads and constraint failures without changing the server message.
+
 ## [1.6.0] - 2026-12-07
 
 ### Added

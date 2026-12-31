@@ -464,7 +464,9 @@ export class Pool extends EventEmitter {
 }
 
 /** Every error the driver raises: statement errors, protocol errors, connection errors. */
-export class SkaidbError extends Error {}
+export class SkaidbError extends Error {
+  readonly serverCode?: 'outcome_unknown' | 'partial_write' | 'under_replicated' | 'not_applied' | 'applied' | 'read_quorum' | 'search_index_behind' | 'scan_budget' | 'duplicate_key' | 'check_violation' | 'not_ready' | 'transaction_conflict';
+}
 
 /**
  * A statement error whose message starts with `transaction conflict:`: the

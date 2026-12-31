@@ -48,7 +48,41 @@ const IDLE_LOOK_MS = 1;
 // more than the reconnect (TCP + TLS + SCRAM) that replaces the connection.
 const DRAIN_BUDGET_BYTES = 8 * 1024 * 1024;
 
-class SkaidbError extends Error {}
+class SkaidbError extends Error {
+  // Classifies a server reply. A code alone never authorizes replaying a write.
+  get serverCode() {
+    let msg = this.message;
+    if (msg.startsWith('batch row ') && msg.endsWith(' rows applied before it)')) {
+      if (!msg.endsWith(' (0 rows applied before it)')) return 'partial_write';
+      msg = msg.slice(msg.indexOf(': ') + 2);
+    }
+    if (msg.includes('; rows of this statement that were written before that and stay: ') ||
+        msg.includes('statement had already written part of its rows')) return 'partial_write';
+    if (msg.startsWith('cluster error: ')) msg = msg.slice('cluster error: '.length);
+    if (msg.startsWith('CAS outcome unknown:') ||
+        msg.startsWith('COMMIT outcome unknown:') ||
+        msg.startsWith('write outcome unknown:') ||
+        msg.startsWith('write quorum not met: 0/')) return 'outcome_unknown';
+    if (msg.startsWith('CAS partial outcome:')) return 'partial_write';
+    if (msg.startsWith('write quorum not met:')) return 'under_replicated';
+    if (msg.startsWith('CAS applied;') || msg.startsWith('search wait not met: the write is applied')) return 'applied';
+    if (msg.includes('not applied; safe to retry') ||
+        (msg.startsWith('COMMIT ') && msg.includes('nothing was applied'))) return 'not_applied';
+    if (msg.startsWith('read quorum not met:') ||
+        msg.startsWith('search incomplete:') ||
+        msg.startsWith('the members do not have the same rows for this search yet')) return 'read_quorum';
+    if (msg.startsWith('the search index is behind')) return 'search_index_behind';
+    if (msg.startsWith('resource limit: scan budget exceeded') ||
+        msg.startsWith('scan budget exceeded')) return 'scan_budget';
+    if (msg.startsWith('unique violation:')) return 'duplicate_key';
+    if (msg.startsWith('check violation:')) return 'check_violation';
+    if (msg.startsWith("unsupported: search index '") &&
+        msg.endsWith("' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly")) return 'not_ready';
+    if (msg.startsWith('resyncing:') ||
+        msg.startsWith('not ready:')) return 'not_ready';
+    if (msg.startsWith('transaction conflict:')) return 'transaction_conflict';
+  }
+}
 
 /**
  * The server refused a COMMIT because another writer changed a row the
